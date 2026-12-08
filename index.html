@@ -141,7 +141,7 @@ hr{border:none;border-top:1px solid var(--line-soft);margin:1.2rem 0}
    Amai — Flämisch B1/B2
    Datenmodell in localStorage unter KEY. Export/Import als JSON.
    ============================================================ */
-const VERSION = "v38";        // muss zu CACHE in sw.js passen
+const VERSION = "v39";        // muss zu CACHE in sw.js passen
 const KEY = "amai.v1";   // nicht umbenennen — daran hängt der gesamte Lernstand
 let PERSIST = "unbekannt";
 const app = document.getElementById("app");
@@ -158,6 +158,10 @@ function buildWords(st){
   const custom = (st.custom||[]).map(w => ({...w, custom:true}));
   WORDS = base.concat(custom).sort((a,b)=>a.rank-b.rank);
   WORDS.forEach((w,i)=>{ w.idx = i; if(w.key===undefined) w.key = w.nl; });
+  // Eigene Änderungen (Bearbeiten in der Abfrage) über die Liste legen.
+  // Das Original bleibt in words.js; S.edits hält nur, was abweicht.
+  const E = st.edits || {};
+  WORDS.forEach(w => { const e = E[w.key]; if(e) Object.assign(w, e); });
   // Umbenannte Einträge: Lernstand unter dem alten Schlüssel mitnehmen.
   const RENAMED = { beetje:"een beetje", heleboel:"een heleboel", poosje:"een poosje",
                     kijkje:"een kijkje", dagje:"een dagje" };
@@ -168,6 +172,8 @@ function buildWords(st){
   buildGloss();
 }
 const byKey = k => WORDS.find(w=>w.key===k);
+// Eintrag, wie er ohne eigene Änderungen aussieht (words.js oder eigenes Wort).
+const origOf = k => window.WORDS.concat(S.custom||[]).find(x => (x.key===undefined ? x.nl : x.key) === k) || {};
 // Mehrere niederländische Wörter können dieselbe deutsche Bedeutung haben.
 // Wer eines davon tippt, hat die Vokabel gewusst — auch wenn ein anderes gemeint war.
 let BYGLOSS = new Map();
@@ -183,7 +189,7 @@ function buildGloss(){
 // ---------- State ----------
 const todayStr = () => new Date().toISOString().slice(0,10);
 function freshState(){
-  return { v:1, cards:{}, known:[], custom:[], marked:[], drilled:{}, lastExport:null,
+  return { v:1, cards:{}, known:[], custom:[], marked:[], drilled:{}, edits:{}, lastExport:null,
            settings:{ sessionSize:7, drillSize:5, newPerDay:8, retention:0.93 },
            daily:{ date:todayStr(), newDone:0 }, history:[] };
 }
@@ -208,6 +214,7 @@ function load(){
   if(S.settings.retention === 0.9 && !S.retLifted){ S.settings.retention = 0.93; S.retLifted = true; }
   if(!Array.isArray(S.marked)) S.marked = [];
   if(!S.drilled) S.drilled = {};
+  if(!S.edits || typeof S.edits !== "object") S.edits = {};
   // Ältere Zustände: Übungszeitpunkt aus der Karte herausziehen.
   for(const k in S.cards){ if(S.cards[k].drilledAt){ S.drilled[k] = S.cards[k].drilledAt; delete S.cards[k].drilledAt; } }
   makeF(S.settings.retention);
@@ -481,7 +488,7 @@ function judge(input, w){
 function prepCard(){
   const key = R.items[R.i], w = byKey(key);
   R.key = key; R.w = w; R.mode = "produce";
-  R.phase = "ask"; R.typed = ""; R.judged = null; R.shownAt = Date.now();
+  R.phase = "ask"; R.typed = ""; R.judged = null; R.shownAt = Date.now(); R.editing = false;
   R.isNew = !S.cards[key];
   const sched = F.repeat(S.cards[key] || createEmptyCard(new Date()), new Date());
   R.preview = { 1:sched[1].card.due, 2:sched[2].card.due, 3:sched[3].card.due, 4:sched[4].card.due };
@@ -548,12 +555,33 @@ function Session(){
   const w = R.w, n = document.createElement("div"); n.className="screen";
   const prog = Math.round(R.i / R.items.length * 100);
   const head = header("Abfrage", `${R.i+1}/${R.items.length}${R.isNew?" · neu":""}`) +
-    `<div class="bar"><i style="width:${prog}%"></i></div>`;
+    `<div class="bar"><i style="width:${prog}%"></i></div>` +
+    `<div><button class="link" data-quit>Runde beenden</button></div>`;
   const artLine = w.art ? `<span class="art">${w.art} </span>` : "";
   const shown = shownForm(w);
   let body, bottom;
 
-  if(R.phase === "ask"){
+  if(R.editing){
+    const orig = origOf(w.key);
+    const edited = !!S.edits[w.key];
+    body = `
+      <div class="grow">
+        <p class="word${shown.length>12?" long":""}" style="margin-top:1rem">${esc(shown)}</p>
+        <label for="ed-de">Deutsch</label>
+        <input id="ed-de" type="text" autocomplete="off" value="${esc(w.de)}">
+        ${w.clozeDe !== undefined || orig.clozeDe !== undefined ? `
+        <label for="ed-cl">Beispielsatz (Deutsch)</label>
+        <textarea id="ed-cl" rows="3">${esc(w.clozeDe||"")}</textarea>` : ""}
+        ${edited ? `<p class="note" style="margin-top:.8rem">Original: ${esc(orig.de||"")}
+          · <button class="link" data-ed-reset>Zurücksetzen</button></p>` : ""}
+      </div>`;
+    bottom = `<div class="bottom">
+        <p class="note pad">&nbsp;</p>
+        <button class="btn primary" data-ed-save>Speichern</button>
+        <button class="btn ghost" data-ed-cancel>Abbrechen</button>
+      </div>`;
+
+  } else if(R.phase === "ask"){
     body = `
       <div class="grow center">
         <p class="word${w.de.length>16?" long":""}">${esc(w.de)}</p>
@@ -604,9 +632,11 @@ function Session(){
       </div>`;
   }
 
-  n.innerHTML = head + body + bottom +
-    `<div style="padding-bottom:1rem"><button class="link" data-quit>Runde beenden</button>
-      <span style="float:right">${R.judged ? `<button class="link" data-mark>${S.marked.includes(R.key) ? "Gemerkt ✓" : "Merken"}</button> · ` : ""}<button class="link" data-skip>Wort ist mir bekannt</button></span></div>`;
+  n.innerHTML = head + body + bottom + (R.editing ? `<div style="padding-bottom:1rem"></div>` :
+    `<div style="padding-bottom:1rem;display:flex;justify-content:${R.judged?"space-between":"flex-end"};gap:.5rem">${
+      R.judged ? `<button class="link" data-edit>Bearbeiten</button>
+        <button class="link" data-mark>${S.marked.includes(R.key) ? "Gemerkt ✓" : "Merken"}</button>` : ""}
+      <button class="link" data-skip>Wort ist mir bekannt</button></div>`);
 
   const check = () => {
     const el = n.querySelector("#ans");
@@ -625,6 +655,31 @@ function Session(){
     if(i >= 0) S.marked.splice(i,1); else S.marked.push(R.key);
     save(); render();
   });
+  on(n,"[data-edit]", ()=>{ R.editing = true; render(); });
+  on(n,"[data-ed-cancel]", ()=>{ R.editing = false; render(); });
+  const applyEdit = (e) => {
+    if(e) S.edits[w.key] = e; else delete S.edits[w.key];
+    buildWords(S); R.w = byKey(R.key); R.editing = false;
+    save(); render();
+  };
+  on(n,"[data-ed-reset]", ()=> applyEdit(null));
+  on(n,"[data-ed-save]", ()=>{
+    const orig = origOf(w.key);
+    const de = n.querySelector("#ed-de").value.trim();
+    if(!de){ alert("Die deutsche Bedeutung darf nicht leer sein."); return; }
+    const e = {};
+    if(de !== orig.de) e.de = de;
+    const cl = n.querySelector("#ed-cl");
+    if(cl){ const v = cl.value.trim(); if(v !== (orig.clozeDe||"")) e.clozeDe = v; }
+    applyEdit(Object.keys(e).length ? e : null);
+  });
+  if(R.editing){
+    setTimeout(()=>{ try{ const el = n.querySelector("#ed-de"); el.focus(); el.setSelectionRange(el.value.length, el.value.length); }catch(e){} }, 30);
+    n.addEventListener("keydown", e => {
+      if(e.key === "Enter" && e.target.id === "ed-de"){ e.preventDefault(); n.querySelector("[data-ed-save]").click(); }
+    });
+    return n;
+  }
   on(n,"[data-skip]", ()=>{
     if(!confirm(`„${w.nl}“ dauerhaft als bekannt markieren?`)) return;
     S.known.push(w.key); delete S.cards[w.key];
